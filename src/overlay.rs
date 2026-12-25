@@ -89,8 +89,6 @@ fn main() {
             .application(app)
             .title("Window switcher")
             .decorated(false)
-            .default_width(1100)
-            .default_height(420)
             .resizable(false)
             .build();
         win.set_modal(true);
@@ -99,22 +97,33 @@ fn main() {
         root.set_margin_bottom(20);
         root.set_margin_start(24);
         root.set_margin_end(24);
-        let title = Label::new(Some("Windows · Alt+Tab"));
-        title.add_css_class("title-2");
+        win.add_css_class("switcher");
+        win.add_css_class(&std::env::var("HYPR_SWITCH_DESIGN").unwrap_or_else(|_| "lithic".into()));
+        let header = GtkBox::new(Orientation::Horizontal, 12);
+        let title = Label::new(Some("Chuyển cửa sổ"));
+        title.add_css_class("heading");
+        title.set_hexpand(true);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_max_width_chars(24);
         title.set_xalign(0.0);
-        root.append(&title);
+        header.append(&title);
+        let count = Label::new(None);
+        header.append(&count);
+        root.append(&header);
         let row = GtkBox::new(Orientation::Horizontal, 12);
         root.append(&row);
-        let hint = Label::new(Some("Giữ Alt, nhấn Tab để chọn cửa sổ · thả Alt để focus"));
-        hint.add_css_class("dim-label");
+        let hint = Label::new(Some("Tab để chọn tiếp     Thả Alt để chuyển"));
+        hint.add_css_class("hint");
         root.append(&hint);
         win.set_child(Some(&root));
         let css = gtk::CssProvider::new();
-        css.load_from_string(
-            ".selected-window { border: 3px solid @accent_color; background-color: alpha(@accent_color, 0.16); }",
-        );
+        css.load_from_string(include_str!("overlay.css"));
         if let Some(display) = gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
         }
         win.present();
 
@@ -131,13 +140,6 @@ fn main() {
         let display_ref = display.clone();
 
         glib::timeout_add_local(Duration::from_millis(30), move || {
-            if manager_ref.borrow().is_none() {
-                if let Ok(capture) = CaptureManager::new() {
-                    *manager_ref.borrow_mut() = Some(capture);
-                } else {
-                    return glib::ControlFlow::Continue;
-                }
-            }
             let Some((order, selected)) = session() else {
                 win.close();
                 return glib::ControlFlow::Break;
@@ -152,11 +154,22 @@ fn main() {
                 .filter_map(|address| lookup.get(address.as_str()).copied())
                 .filter(|client| !client.app.starts_with("dev.hyprswitch"))
                 .collect();
+            let index = ordered
+                .iter()
+                .position(|c| c.address == selected)
+                .unwrap_or(0);
+            let start = index.saturating_sub(1).min(ordered.len().saturating_sub(3));
+            let visible = &ordered[start..ordered.len().min(start + 3)];
             let signature = format!(
                 "{selected}|{:?}",
                 ordered
                     .iter()
-                    .map(|client| (&client.address, &client.title, client.workspace))
+                    .map(|client| (
+                        &client.address,
+                        &client.title,
+                        &client.app,
+                        client.workspace
+                    ))
                     .collect::<Vec<_>>()
             );
             if *signature_ref.borrow() != signature {
@@ -168,32 +181,47 @@ fn main() {
                 textures_ref
                     .borrow_mut()
                     .retain(|id, _| active_ids.contains(id));
-                for client in &ordered {
+                if let Some(client) = ordered.get(index) {
+                    title.set_text(&client.app);
+                    count.set_text(&format!("{} / {}", index + 1, ordered.len()));
+                }
+                for client in visible {
                     let card = GtkBox::new(Orientation::Vertical, 8);
-                    card.add_css_class("card");
-                    if client.address == selected {
-                        card.add_css_class("selected-window");
+                    card.add_css_class("tile");
+                    let active = client.address == selected;
+                    if active {
+                        card.add_css_class("chosen");
                     }
-                    card.set_size_request(250, 250);
-                    let heading_text = if client.address == selected {
-                        format!("▶ ĐANG CHỌN · Workspace {}", client.workspace)
-                    } else {
-                        format!("Workspace {}", client.workspace)
-                    };
-                    let heading = Label::new(Some(&heading_text));
-                    heading.add_css_class("title-3");
+                    let heading = Label::new(Some(&format!(
+                        "Không gian {}{}",
+                        client.workspace,
+                        if active { "    ✓" } else { "" }
+                    )));
+                    heading.set_xalign(0.0);
+                    heading.add_css_class("workspace");
                     card.append(&heading);
+                    // A texture's native resolution must not set the window's natural size.
+                    let frame = gtk::Overlay::new();
+                    let placeholder = Label::new(Some(&client.app));
+                    placeholder.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    placeholder.set_max_width_chars(18);
+                    placeholder.set_size_request(220, 136);
+                    frame.set_child(Some(&placeholder));
                     let picture = Picture::new();
                     picture.set_can_shrink(true);
                     picture.set_content_fit(gtk::ContentFit::Contain);
-                    picture.set_size_request(220, 145);
+                    frame.add_overlay(&picture);
+                    picture.connect_paintable_notify(move |p| {
+                        placeholder.set_opacity(if p.paintable().is_some() { 0.0 } else { 1.0 })
+                    });
                     if let Some(texture) = textures_ref.borrow().get(&client.id) {
                         picture.set_paintable(Some(texture));
                     }
-                    card.append(&picture);
+                    card.append(&frame);
                     let label = Label::new(Some(&client.title));
                     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                    label.set_max_width_chars(28);
+                    label.set_max_width_chars(18);
+                    label.set_xalign(0.0);
                     card.append(&label);
                     row_ref.append(&card);
                     pictures_ref.borrow_mut().insert(client.id, picture);
@@ -201,6 +229,9 @@ fn main() {
                 *signature_ref.borrow_mut() = signature;
             }
 
+            if manager_ref.borrow().is_none() {
+                *manager_ref.borrow_mut() = CaptureManager::new().ok();
+            }
             if let Some(capture) = manager_ref.borrow_mut().as_mut() {
                 if capture.dispatch_pending().is_ok() {
                     let _ = capture.drain_new();

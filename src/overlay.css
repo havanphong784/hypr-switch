@@ -1,0 +1,26 @@
+/* Hallmark v2.0.0 | app | Ryoku | signature: three-window filmstrip */
+/* Critique: reserve the selection border so cycling never shifts the previews. */
+@define-color panel @theme_bg_color;
+@define-color ink @theme_fg_color;
+@define-color signal @theme_selected_bg_color;
+@define-color surface mix(@panel, @ink, 0.065);
+@define-color chosen mix(@panel, @signal, 0.18);
+
+window.switcher { background: @panel; color: @ink; }
+.switcher .tile {
+  padding: 12px;
+  background: @surface;
+  border: 2px solid @surface;
+}
+window.material { border-radius: 28px; }
+.material .tile { border-radius: 12px; }
+window.adwaita { border-radius: 15px; }
+.adwaita .tile { border-radius: 12px; background: mix(@panel, @ink, 0.10); }
+window.fluent { border-radius: 8px; }
+.fluent .tile { border-radius: 4px; box-shadow: inset 0 0 0 1px alpha(@ink, 0.14); }
+.lithic .tile { border-radius: 8px 0 8px 0; }
+window.lithic { border-radius: 14px 0 14px 0; }
+.switcher .tile.chosen { background: @chosen; border-color: @signal; }
+.switcher .heading { font-size: 1.3em; font-weight: bold; }
+.switcher .workspace { font-weight: bold; }
+.switcher .hint { color: mix(@panel, @ink, 0.78); }

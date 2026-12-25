@@ -176,9 +176,19 @@ def overlay_python() -> str:
     raise RuntimeError("không tìm thấy Python có GTK 4 (cần python-gobject và gtk4)")
 
 
+def overlay_design():
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    try:
+        design = read_json(config / "ryoku/shell.json", {}).get("theme", {}).get("design")
+    except (OSError, AttributeError):
+        return "lithic"
+    return design if design in ("material", "adwaita", "fluent") else "lithic"
+
+
 def overlay_environment() -> dict[str, str]:
     """Restore a usable Wayland environment when Hyprland exec_cmd omits it."""
     env = os.environ.copy()
+    env["HYPR_SWITCH_DESIGN"] = overlay_design()
     runtime_dir = env.get("XDG_RUNTIME_DIR")
     if not env.get("WAYLAND_DISPLAY") and runtime_dir:
         sockets = sorted(Path(runtime_dir).glob("wayland-[0-9]*"))
@@ -318,68 +328,75 @@ def launch_ui():
     try:
         import gi
         gi.require_version("Gtk", "4.0")
-        from gi.repository import Gtk, Gdk, GLib
+        from gi.repository import Gtk, Gdk, GLib, Pango
     except Exception as e:
         raise RuntimeError(f"Không nạp được GTK 4: {e}")
 
     class Picker(Gtk.Application):
         def __init__(self):
             super().__init__(application_id="dev.hyprswitch.Picker", flags=0)
-            self.items = []
-            self.index = 0
         def do_activate(self):
             self.session = read_json(session_path(), None)
             if not self.session:
                 self.quit(); return
-            all_items = {w["id"]: w for w in workspaces()}
-            self.items = [all_items[i] for i in self.session["order"] if i in all_items]
-            if not self.items:
-                self.quit(); return
-            self.index = self.session["index"]
+            self.clients = {c["address"]: c for c in hypr("-j", "clients")}
             self.win = Gtk.ApplicationWindow(application=self)
             self.win.set_title("Workspace switcher")
             self.win.set_decorated(False)
-            self.win.set_default_size(620, 260)
+            self.win.add_css_class("switcher")
+            self.win.add_css_class(overlay_design())
             self.win.set_resizable(False)
             self.win.set_modal(True)
             outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
             outer.set_margin_top(20); outer.set_margin_bottom(20); outer.set_margin_start(24); outer.set_margin_end(24)
-            title = Gtk.Label(label="Workspaces")
-            title.add_css_class("title-2"); title.set_xalign(0)
-            outer.append(title)
+            self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=32)
+            self.title.add_css_class("heading")
+            outer.append(self.title)
             self.row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             outer.append(self.row)
-            hint = Gtk.Label(label="Giữ Alt, nhấn Tab để duyệt · thả Alt để chuyển")
-            hint.add_css_class("dim-label"); outer.append(hint)
+            hint = Gtk.Label(label="Tab để chọn tiếp     Thả Alt để chuyển")
+            hint.add_css_class("hint"); outer.append(hint)
             self.win.set_child(outer)
             self.draw_items()
             self.win.present()
             GLib.timeout_add(55, self.refresh_session)
         def draw_items(self):
             while child := self.row.get_first_child(): self.row.remove(child)
-            for i,w in enumerate(self.items):
-                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
-                box.add_css_class("card")
-                if i == self.index: box.add_css_class("suggested-action")
-                box.set_size_request(130, 110)
-                box.set_halign(Gtk.Align.CENTER); box.set_valign(Gtk.Align.CENTER)
-                name = Gtk.Label(label=str(w.get("name") or w["id"]))
-                name.add_css_class("title-3")
-                info = Gtk.Label(label=f"{w.get('monitor','—')} · {w.get('windows',0)} cửa sổ")
-                info.add_css_class("dim-label")
-                box.append(name); box.append(info); self.row.append(box)
+            windows = self.session["windows"]
+            index = self.session["window_index"]
+            self.title.set_text(f"Chuyển cửa sổ    {index + 1} / {len(windows)}")
+            start = max(0, min(index - 1, len(windows) - 3))
+            for i, address in enumerate(windows[start:start + 3], start):
+                client = self.clients.get(address, {})
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                box.add_css_class("tile")
+                box.set_size_request(220, 100)
+                if i == index:
+                    box.add_css_class("chosen")
+                workspace = client.get("workspace", {}).get("id", "—")
+                heading = Gtk.Label(label=f"Không gian {workspace}" + ("    ✓" if i == index else ""), xalign=0)
+                heading.add_css_class("workspace")
+                box.append(heading)
+                for key in ("class", "title"):
+                    label = Gtk.Label(label=client.get(key) or "—", xalign=0,
+                                      ellipsize=Pango.EllipsizeMode.END, max_width_chars=18)
+                    label.add_css_class("heading" if key == "class" else "hint")
+                    box.append(label)
+                self.row.append(box)
+
         def refresh_session(self):
             state = read_json(session_path(), None)
             if not state:
-                self.quit(); return GLib.SOURCE_REMOVE
-            if state.get("order") != self.session.get("order"):
-                all_items = {w["id"]: w for w in workspaces()}
-                self.items = [all_items[i] for i in state["order"] if i in all_items]
-            self.session = state
-            self.index = min(state.get("index", 0), max(0, len(self.items) - 1))
-            self.draw_items()
+                self.quit()
+                return GLib.SOURCE_REMOVE
+            if state != self.session:
+                if state["windows"] != self.session["windows"]:
+                    self.clients = {c["address"]: c for c in hypr("-j", "clients")}
+                self.session = state
+                self.draw_items()
             return GLib.SOURCE_CONTINUE
-    css = b"window { background: alpha(@window_bg_color, 0.97); color: @window_fg_color; border-radius: 14px; } .card { padding: 14px; border-radius: 10px; border: 1px solid alpha(currentColor, 0.16); } .suggested-action { outline: 2px solid @accent_color; }"
+
+    css = (Path(__file__).resolve().parent / "src/overlay.css").read_bytes()
     provider = Gdk.Display.get_default()
     if provider:
         style = Gtk.CssProvider(); style.load_from_data(css); Gtk.StyleContext.add_provider_for_display(provider, style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
