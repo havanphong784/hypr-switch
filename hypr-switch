@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""Small, user-bound Hyprland workspace switcher and read-only cleanup planner."""
+from __future__ import annotations
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def hypr(*args: str):
+    try:
+        p = subprocess.run(["hyprctl", *args], check=True, text=True, capture_output=True, timeout=3)
+    except FileNotFoundError as e:
+        raise RuntimeError("không tìm thấy hyprctl trong PATH") from e
+    except subprocess.CalledProcessError as e:
+        detail = (e.stderr or e.stdout or str(e)).strip()
+        raise RuntimeError(f"hyprctl {' '.join(args)} thất bại (mã {e.returncode}): {detail}") from e
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"hyprctl {' '.join(args)} hết thời gian chờ") from e
+    return json.loads(p.stdout) if "-j" in args else p.stdout.strip()
+
+
+def workspaces():
+    return [w for w in hypr("-j", "workspaces") if isinstance(w.get("id"), int) and w["id"] > 0]
+
+
+def current_id():
+    return hypr("-j", "activeworkspace")["id"]
+
+
+def lua_string(value: str) -> str:
+    """Quote data as a Lua string literal without interpolating user content."""
+    return json.dumps(value, ensure_ascii=True)
+
+
+def focus_workspace(workspace: str):
+    # Hyprland 0.57.2 dispatch accepts a Lua dispatcher expression, not the
+    # legacy `dispatch workspace <selector>` argument layout.
+    hypr("dispatch", f"hl.dsp.focus({{ workspace = {lua_string(workspace)} }})")
+
+
+def switch(direction: str):
+    # e+/-1 selects the next/previous existing workspace.
+    selector = {"next": "e+1", "previous": "e-1"}[direction]
+    focus_workspace(selector)
+
+
+def state_dir() -> Path:
+    root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    path = root / "hypr-switch"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def session_path() -> Path:
+    return state_dir() / "alt-tab-session.json"
+
+
+def history_path() -> Path:
+    return state_dir() / "workspace-mru.json"
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def write_json_atomic(path: Path, value):
+    temp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False))
+    os.chmod(temp, 0o600)
+    os.replace(temp, path)
+
+
+def mru_order(items, monitor: str, active: int, history: dict) -> list[int]:
+    ids = [w["id"] for w in items if w.get("monitor") == monitor]
+    prior = history.get(monitor, [])
+    order = [i for i in prior if i in ids and i != active]
+    order.extend(i for i in sorted(ids) if i != active and i not in order)
+    return ([active] if active in ids else []) + order
+
+
+def valid_session(state, items, monitor):
+    if not isinstance(state, dict) or state.get("monitor") != monitor:
+        return False
+    order = state.get("order")
+    index = state.get("index")
+    ids = {w["id"] for w in items if w.get("monitor") == monitor}
+    windows = state.get("windows")
+    window_index = state.get("window_index")
+    return (
+        isinstance(order, list) and len(order) >= 2
+        and all(isinstance(i, int) and i in ids for i in order)
+        and isinstance(index, int) and 0 <= index < len(order)
+        and isinstance(windows, list) and len(windows) >= 2
+        and all(isinstance(w, str) and w.startswith("0x") for w in windows)
+        and isinstance(window_index, int) and 0 <= window_index < len(windows)
+    )
+
+
+def window_order(monitor: str, workspace_order: list[int]) -> list[str]:
+    """Order windows by workspace MRU, then Hyprland focus history."""
+    workspace_rank = {workspace: rank for rank, workspace in enumerate(workspace_order)}
+    active = hypr("-j", "activewindow")
+    clients = hypr("-j", "clients")
+    candidates = [
+        client for client in clients
+        if client.get("workspace", {}).get("id") in workspace_rank
+        and client.get("address")
+        and not str(client.get("class", "")).startswith("dev.hyprswitch")
+    ]
+    candidates.sort(key=lambda client: (
+        workspace_rank[client["workspace"]["id"]],
+        client.get("focusHistoryID", 2**31),
+    ))
+    addresses = [client["address"] for client in candidates]
+    active_address = active.get("address")
+    if active_address in addresses:
+        addresses.remove(active_address)
+        addresses.insert(0, active_address)
+    return addresses
+
+
+def focus_window(address: str):
+    if not isinstance(address, str) or not address.startswith("0x"):
+        raise RuntimeError("địa chỉ cửa sổ không hợp lệ")
+    hypr("dispatch", f'hl.dsp.focus({{ window = {lua_string("address:" + address)} }})')
+
+
+def selected_window_workspace(state: dict, clients: list[dict]) -> int | None:
+    if not state.get("windows"):
+        return None
+    selected = state["windows"][state["window_index"]]
+    return next(
+        (client.get("workspace", {}).get("id") for client in clients if client.get("address") == selected),
+        None,
+    )
+
+
+def advance_window(state: dict) -> dict:
+    state["window_index"] = (state["window_index"] + 1) % len(state["windows"])
+    return state
+
+
+def overlay_command() -> list[str]:
+    """Prefer the native DMA-BUF preview; retain the GTK Python fallback."""
+    native = Path(__file__).resolve().parent / "target" / "release" / "hypr-switch-overlay"
+    if native.is_file() and os.access(native, os.X_OK):
+        return [str(native)]
+    native = Path(__file__).resolve().parent / "target" / "debug" / "hypr-switch-overlay"
+    if native.is_file() and os.access(native, os.X_OK):
+        return [str(native)]
+    return [overlay_python(), str(Path(__file__).resolve()), "overlay"]
+
+
+def overlay_python() -> str:
+    """Choose an interpreter with GTK 4 for the detached overlay process."""
+    candidates = [sys.executable, "/usr/bin/python3"]
+    for interpreter in dict.fromkeys(candidates):
+        try:
+            probe = subprocess.run(
+                [interpreter, "-c", "import gi; gi.require_version('Gtk', '4.0')"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=3,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0:
+            return interpreter
+    raise RuntimeError("không tìm thấy Python có GTK 4 (cần python-gobject và gtk4)")
+
+
+def overlay_environment() -> dict[str, str]:
+    """Restore a usable Wayland environment when Hyprland exec_cmd omits it."""
+    env = os.environ.copy()
+    runtime_dir = env.get("XDG_RUNTIME_DIR")
+    if not env.get("WAYLAND_DISPLAY") and runtime_dir:
+        sockets = sorted(Path(runtime_dir).glob("wayland-[0-9]*"))
+        if sockets:
+            env["WAYLAND_DISPLAY"] = sockets[-1].name
+    return env
+
+
+def cycle_workspace():
+    # Serialize repeated keybind processes so a fast key-repeat cannot lose a step.
+    lock_path = state_dir() / "alt-tab.lock"
+    with lock_path.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        items = workspaces()
+        active = hypr("-j", "activeworkspace")
+        monitor = active.get("monitor")
+        active_id = active["id"]
+        state = read_json(session_path(), None)
+        if not valid_session(state, items, monitor):
+            history = read_json(history_path(), {})
+            order = mru_order(items, monitor, active_id, history)
+            if len(order) < 2:
+                print("Không có workspace khác trên màn hình đang focus.")
+                return
+            windows = window_order(monitor, order)
+            if len(windows) < 2:
+                print("Không có cửa sổ khác để chuyển focus.")
+                return
+            state = {
+                "monitor": monitor,
+                "order": order,
+                "index": 1,
+                "windows": windows,
+                "window_index": 1,
+            }
+            write_json_atomic(session_path(), state)
+            subprocess.Popen(
+                overlay_command(),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+                env=overlay_environment(),
+            )
+        else:
+            clients = hypr("-j", "clients")
+            live_addresses = {client.get("address") for client in clients}
+            state["windows"] = [address for address in state["windows"] if address in live_addresses]
+            if not state["windows"]:
+                session_path().unlink(missing_ok=True)
+                return
+            state["window_index"] %= len(state["windows"])
+            state = advance_window(state)
+            selected = state["windows"][state["window_index"]]
+            selected_ws = next((c.get("workspace", {}).get("id") for c in clients if c.get("address") == selected), None)
+            if selected_ws in state["order"]:
+                state["index"] = state["order"].index(selected_ws)
+            write_json_atomic(session_path(), state)
+        selected = state["windows"][state["window_index"]]
+        print(selected)
+
+
+def commit_workspace():
+    with (state_dir() / "alt-tab.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = read_json(session_path(), None)
+        if not state or not isinstance(state.get("order"), list):
+            return
+        active = hypr("-j", "activeworkspace")
+        items = workspaces()
+        if not valid_session(state, items, active.get("monitor")):
+            session_path().unlink(missing_ok=True)
+            return
+        selected = state["windows"][state["window_index"]]
+        clients = hypr("-j", "clients")
+        client = next((c for c in clients if c.get("address") == selected), None)
+        if client is None:
+            session_path().unlink(missing_ok=True)
+            raise RuntimeError("cửa sổ được chọn đã đóng trước khi commit")
+        target = client.get("workspace", {}).get("id")
+        if target not in state["order"]:
+            session_path().unlink(missing_ok=True)
+            raise RuntimeError("workspace của cửa sổ được chọn không còn trong phiên Alt+Tab")
+        focus_workspace(str(target))
+        hypr("dispatch", 'hl.dsp.window.close({ window = "class:dev.hyprswitch.Preview" })')
+        focus_window(selected)
+        history = read_json(history_path(), {})
+        previous = [i for i in history.get(state["monitor"], []) if i != target]
+        history[state["monitor"]] = [target] + previous
+        write_json_atomic(history_path(), history)
+        session_path().unlink(missing_ok=True)
+
+
+def cancel_workspace():
+    with (state_dir() / "alt-tab.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        session_path().unlink(missing_ok=True)
+
+
+def compact_plan(ws):
+    ordered = sorted(ws, key=lambda w: w["id"])
+    return [(w["id"], i + 1) for i, w in enumerate(ordered) if w["id"] != i + 1]
+
+
+def cleanup(apply: bool):
+    ws = workspaces()
+    monitors = hypr("-j", "monitors")
+    print("Workspace đang có:")
+    for w in sorted(ws, key=lambda x: x["id"]):
+        print(f"  {w['id']:>4}  {w.get('name') or '—':<12}  màn hình {w.get('monitor', '—')}  cửa sổ {w.get('windows', 0)}")
+    print("\nMàn hình đang có:")
+    for m in monitors:
+        print(f"  {m.get('name')}  workspace {m.get('activeWorkspace', {}).get('id', '—')}")
+    plan = compact_plan(ws)
+    if not plan:
+        print("\nWorkspace số đã liên tiếp; không có thay đổi.")
+        return
+    print("\nKế hoạch compact (không tự đổi màn hình):")
+    for old, new in plan:
+        print(f"  {old} → {new}")
+    if not apply:
+        print("\nChỉ xem kế hoạch. Dùng `hypr-switch cleanup --compact --apply` để xác nhận.")
+        return
+    if os.environ.get("HYPR_SWITCH_CONFIRM") != "yes":
+        raise RuntimeError("Đây là thao tác thay đổi workspace. Đặt HYPR_SWITCH_CONFIRM=yes cùng lệnh sau khi đã xem kế hoạch.")
+    # Targets in a compact plan are <= their source IDs. Applying from the
+    # largest source downward frees each destination before it is needed.
+    for old, new in sorted(plan, reverse=True):
+        expression = (
+            "hl.dsp.workspace.change_id({ "
+            f"workspace = {lua_string(str(old))}, id = {new} "
+            "})"
+        )
+        hypr("dispatch", expression)
+    print("Đã compact workspace ID.")
+
+
+def launch_ui():
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk, Gdk, GLib
+    except Exception as e:
+        raise RuntimeError(f"Không nạp được GTK 4: {e}")
+
+    class Picker(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="dev.hyprswitch.Picker", flags=0)
+            self.items = []
+            self.index = 0
+        def do_activate(self):
+            self.session = read_json(session_path(), None)
+            if not self.session:
+                self.quit(); return
+            all_items = {w["id"]: w for w in workspaces()}
+            self.items = [all_items[i] for i in self.session["order"] if i in all_items]
+            if not self.items:
+                self.quit(); return
+            self.index = self.session["index"]
+            self.win = Gtk.ApplicationWindow(application=self)
+            self.win.set_title("Workspace switcher")
+            self.win.set_decorated(False)
+            self.win.set_default_size(620, 260)
+            self.win.set_resizable(False)
+            self.win.set_modal(True)
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+            outer.set_margin_top(20); outer.set_margin_bottom(20); outer.set_margin_start(24); outer.set_margin_end(24)
+            title = Gtk.Label(label="Workspaces")
+            title.add_css_class("title-2"); title.set_xalign(0)
+            outer.append(title)
+            self.row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            outer.append(self.row)
+            hint = Gtk.Label(label="Giữ Alt, nhấn Tab để duyệt · thả Alt để chuyển")
+            hint.add_css_class("dim-label"); outer.append(hint)
+            self.win.set_child(outer)
+            self.draw_items()
+            self.win.present()
+            GLib.timeout_add(55, self.refresh_session)
+        def draw_items(self):
+            while child := self.row.get_first_child(): self.row.remove(child)
+            for i,w in enumerate(self.items):
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+                box.add_css_class("card")
+                if i == self.index: box.add_css_class("suggested-action")
+                box.set_size_request(130, 110)
+                box.set_halign(Gtk.Align.CENTER); box.set_valign(Gtk.Align.CENTER)
+                name = Gtk.Label(label=str(w.get("name") or w["id"]))
+                name.add_css_class("title-3")
+                info = Gtk.Label(label=f"{w.get('monitor','—')} · {w.get('windows',0)} cửa sổ")
+                info.add_css_class("dim-label")
+                box.append(name); box.append(info); self.row.append(box)
+        def refresh_session(self):
+            state = read_json(session_path(), None)
+            if not state:
+                self.quit(); return GLib.SOURCE_REMOVE
+            if state.get("order") != self.session.get("order"):
+                all_items = {w["id"]: w for w in workspaces()}
+                self.items = [all_items[i] for i in state["order"] if i in all_items]
+            self.session = state
+            self.index = min(state.get("index", 0), max(0, len(self.items) - 1))
+            self.draw_items()
+            return GLib.SOURCE_CONTINUE
+    css = b"window { background: alpha(@window_bg_color, 0.97); color: @window_fg_color; border-radius: 14px; } .card { padding: 14px; border-radius: 10px; border: 1px solid alpha(currentColor, 0.16); } .suggested-action { outline: 2px solid @accent_color; }"
+    provider = Gdk.Display.get_default()
+    if provider:
+        style = Gtk.CssProvider(); style.load_from_data(css); Gtk.StyleContext.add_provider_for_display(provider, style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    Picker().run([])
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="hypr-switch", description="Workspace switcher and safe cleanup planner for Hyprland 0.57.2+")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("ui", help="Mở overlay cho phiên Alt+Tab đang chạy")
+    sub.add_parser("cycle", help="Alt+Tab: tiến lựa chọn workspace MRU, chưa commit")
+    sub.add_parser("commit", help="Alt release: chuyển sang workspace đang chọn")
+    sub.add_parser("cancel", help="Hủy phiên Alt+Tab")
+    sub.add_parser("overlay", help=argparse.SUPPRESS)
+    for name in ("next", "previous", "back", "forward"):
+        sub.add_parser(name, help="Chuyển workspace")
+    clean = sub.add_parser("cleanup", help="Liệt kê workspace và xem kế hoạch compact")
+    clean.add_argument("--compact", action="store_true", help="Tính compact ID dương; mặc định chỉ hiển thị")
+    clean.add_argument("--apply", action="store_true", help="Áp dụng kế hoạch compact")
+    args = parser.parse_args()
+    try:
+        if args.command == "ui": launch_ui()
+        elif args.command == "overlay": launch_ui()
+        elif args.command == "cycle": cycle_workspace()
+        elif args.command == "commit": commit_workspace()
+        elif args.command == "cancel": cancel_workspace()
+        elif args.command == "cleanup":
+            if args.apply and not args.compact: parser.error("--apply yêu cầu --compact")
+            cleanup(args.apply)
+        elif args.command in ("next", "previous", "back", "forward"):
+            switch({"back":"previous", "forward":"next"}.get(args.command, args.command))
+    except RuntimeError as e:
+        print(f"hypr-switch: {e}", file=sys.stderr); return 1
+    return 0
+
+if __name__ == "__main__": raise SystemExit(main())
