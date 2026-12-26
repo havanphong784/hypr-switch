@@ -1,16 +1,29 @@
 # hypr-switch
 
-CLI and GTK 4 overlay for Hyprland. Detected target version: **0.57.2**. Workspace state and actions go directly through `hyprctl`; Ryoku is not used. GTK follows the desktop palette and has no private theme picker.
+Hyprland window switcher with a Quickshell overlay. The QML frontend uses Ryogami’s own `CardField` renderer, slice shaders and `CardOverlay` captions. Window selection stays in hypr-switch.
+
+## Build the QML frontend
+
+On Ryoku, install Quickshell, Ryogami, the Ryoku QML modules, Qt 6 Quick development files, pkg-config and a C++20 compiler. From the repository root run
+
+```sh
+./qml/build.sh
+```
+
+The launcher automatically prefers the compiled module in `target/qml/WindowSource`. It falls back to GTK when the module, Quickshell or Ryogami is absent. Rebuild after updating Ryogami. The bridge uses the private [CardSource interface at 5c8db9c](https://github.com/Ryoku-dev/ryoku/blob/5c8db9c/ryoku/shell/ryogami/picker/src/scene/cardsource.h). Check for interface changes before upgrading. The QML integration is GPL-3.0-or-later, see [NOTICE](qml/NOTICE) and [LICENSE](qml/LICENSE).
+
+The overlay uses the selected monitor’s layer-shell overlay plane and releases keyboard and pointer input before folding away. Quickshell collects per-window thumbnails and refreshes the selected preview. The renderer reads images from a private temporary directory in `XDG_RUNTIME_DIR`, removed on normal exit. If the compositor cannot capture a window, its application name and icon remain visible.
 
 ## Alt+Tab session
 
 ```sh
 ./hypr-switch cycle   # advance selection in this monitor's MRU order; do not focus yet
-./hypr-switch commit  # focus selected workspace (bind this to Alt release)
+./hypr-switch cycle --reverse  # step backwards
+./hypr-switch commit  # focus selected window (bind this to Alt release)
 ./hypr-switch cancel  # dismiss without changing focus
 ```
 
-The first `cycle` shows the overlay. Repeated calls advance the selected workspace. Only `commit` changes focus. Workspace recency is recorded per monitor after commit in `${XDG_CACHE_HOME:-$HOME/.cache}/hypr-switch/workspace-mru.json`; before the history is populated, the active workspace comes first and remaining workspaces use numeric ID order. Workspaces on other monitors are excluded.
+The switcher lists windows on the focused monitor in recent focus order, including windows on the same workspace. The carousel centers the selection and wraps without pagination. While the overlay has keyboard focus, use the arrow keys to move, Enter to select, or Escape to cancel. Click a preview to select it immediately. The Python fallback displays application names in place of live previews.
 
 ## Hyprland Lua binds
 
@@ -24,8 +37,9 @@ local commit = hl.dsp.exec_cmd(switcher .. " commit")
 -- Replace the exact Alt+Tab bind used by Ryoku's base configuration.
 pcall(hl.unbind, "ALT + Tab")
 
--- Each Tab press advances the workspace preview while Alt stays held.
+-- Each Tab press advances the window selection while Alt stays held.
 hl.bind("ALT + Tab", cycle, { repeating = true })
+hl.bind("ALT + SHIFT + Tab", hl.dsp.exec_cmd(switcher .. " cycle --reverse"), { repeating = true })
 
 -- Commit on either Alt key release. Match the keysym regardless of the
 -- modifier mask, and let the release pass through to the focused app.
@@ -52,9 +66,9 @@ end, {
 })
 ```
 
-The first Tab press previews the most recently used other workspace on the focused monitor. Each repeated press advances to the next workspace in that monitor's MRU order; releasing Alt commits the preview. The Tab-release fallback commits only after both Alt keys are up, covering keyboards that report the releases in the opposite order. If both release handlers run, `commit` is safe to repeat: after the first call removes the session, the next call does nothing.
+Alt+Tab starts on the previous window. Alt+Shift+Tab starts at the other end. Release Alt to switch. The Tab-release fallback commits only after both Alt keys are up, covering keyboards that report the releases in the opposite order. If both release handlers run, `commit` is safe to repeat: after the first call removes the session, the next call does nothing.
 
-Reload with `ryoku wm act config.reload`. The GTK overlay does not capture Alt/Tab; Hyprland owns key events and sends CLI actions. To install this in the live config, first check ownership with `ryoku owner ~/.config/hypr/user.lua`, append the Lua block there, validate with `luac -p ~/.config/hypr/user.lua`, then reload.
+Reload with `ryoku wm act config.reload`. Hyprland starts the session. The QML overlay handles navigation and Alt release while it holds exclusive keyboard focus. The CLI release binding also covers quick taps before the overlay maps. To install this in the live config, first check ownership with `ryoku owner ~/.config/hypr/user.lua`, append the Lua block there, validate with `luac -p ~/.config/hypr/user.lua`, then reload.
 
 ## Other commands
 

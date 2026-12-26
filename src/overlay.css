@@ -1,26 +1,32 @@
-/* Hallmark v2.0.0 | app | Ryoku | signature: three-window filmstrip */
-/* Critique: reserve the selection border so cycling never shifts the previews. */
+/* Hallmark v2.0.0 | app | Ryoku | wallpaper picker carousel */
+/* Critique: keep the active preview centered and leave the desktop visible. */
 @define-color panel @theme_bg_color;
 @define-color ink @theme_fg_color;
-@define-color signal @theme_selected_bg_color;
-@define-color surface mix(@panel, @ink, 0.065);
-@define-color chosen mix(@panel, @signal, 0.18);
+@define-color signal mix(@theme_selected_bg_color, @theme_selected_fg_color, 0.42);
+@define-color clear alpha(@panel, 0);
+@define-color shadow alpha(black, 0.42);
+@define-color caption alpha(black, 0.76);
+@define-color paper white;
 
-window.switcher { background: @panel; color: @ink; }
+window.switcher { background: @clear; box-shadow: none; color: @ink; }
 .switcher .tile {
-  padding: 12px;
-  background: @surface;
-  border: 2px solid @surface;
+  transform: skewX(-16deg);
+  background: @panel;
+  border: 3px solid @shadow;
+  box-shadow: 4px 6px 0 @shadow;
 }
-window.material { border-radius: 28px; }
-.material .tile { border-radius: 12px; }
-window.adwaita { border-radius: 15px; }
-.adwaita .tile { border-radius: 12px; background: mix(@panel, @ink, 0.10); }
-window.fluent { border-radius: 8px; }
-.fluent .tile { border-radius: 4px; box-shadow: inset 0 0 0 1px alpha(@ink, 0.14); }
-.lithic .tile { border-radius: 8px 0 8px 0; }
-window.lithic { border-radius: 14px 0 14px 0; }
-.switcher .tile.chosen { background: @chosen; border-color: @signal; }
+.material .tile { border-radius: 28px; }
+.adwaita .tile { border-radius: 15px; }
+.fluent .tile { border-radius: 8px; }
+.lithic .tile { border-radius: 20px; }
+.switcher .tile:hover { border-color: @ink; }
+.switcher .tile.chosen { border-color: @signal; }
 .switcher .heading { font-size: 1.3em; font-weight: bold; }
-.switcher .workspace { font-weight: bold; }
-.switcher .hint { color: mix(@panel, @ink, 0.78); }
+.switcher .caption, .switcher .badge {
+  background: @caption;
+  color: @paper;
+  padding: 4px 12px;
+  font-weight: bold;
+}
+.switcher .badge { margin: 8px 12px; border-radius: 4px; }
+.switcher.flat .tile { transform: none; }

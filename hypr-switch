@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import secrets
+import shutil
 import sys
 
 
@@ -95,7 +97,7 @@ def valid_session(state, items, monitor):
     windows = state.get("windows")
     window_index = state.get("window_index")
     return (
-        isinstance(order, list) and len(order) >= 2
+        isinstance(order, list) and len(order) >= 1
         and all(isinstance(i, int) and i in ids for i in order)
         and isinstance(index, int) and 0 <= index < len(order)
         and isinstance(windows, list) and len(windows) >= 2
@@ -104,8 +106,8 @@ def valid_session(state, items, monitor):
     )
 
 
-def window_order(monitor: str, workspace_order: list[int]) -> list[str]:
-    """Order windows by workspace MRU, then Hyprland focus history."""
+def window_order(monitor: str, workspace_order: list[int], info=None) -> list[str]:
+    """Use focus history across all workspaces on this monitor."""
     workspace_rank = {workspace: rank for rank, workspace in enumerate(workspace_order)}
     active = hypr("-j", "activewindow")
     clients = hypr("-j", "clients")
@@ -116,9 +118,16 @@ def window_order(monitor: str, workspace_order: list[int]) -> list[str]:
         and not str(client.get("class", "")).startswith("dev.hyprswitch")
     ]
     candidates.sort(key=lambda client: (
+        client.get("focusHistoryID", -1) < 0,
+        client.get("focusHistoryID", -1),
         workspace_rank[client["workspace"]["id"]],
-        client.get("focusHistoryID", 2**31),
     ))
+    if info is not None:
+        for c in candidates:
+            info[c["address"]] = {
+                "title": c.get("title", ""), "app": c.get("class", ""),
+                "workspace": c["workspace"]["id"],
+            }
     addresses = [client["address"] for client in candidates]
     active_address = active.get("address")
     if active_address in addresses:
@@ -143,13 +152,17 @@ def selected_window_workspace(state: dict, clients: list[dict]) -> int | None:
     )
 
 
-def advance_window(state: dict) -> dict:
-    state["window_index"] = (state["window_index"] + 1) % len(state["windows"])
+def advance_window(state: dict, step=1) -> dict:
+    state["window_index"] = (state["window_index"] + step) % len(state["windows"])
     return state
 
 
 def overlay_command() -> list[str]:
-    """Prefer the native DMA-BUF preview; retain the GTK Python fallback."""
+    """Use the Ryogami renderer when installed, keeping GTK for other desktops."""
+    root = Path(__file__).resolve().parent
+    if (shutil.which("qs") and (root / "target/qml/WindowSource/libwindows.so").is_file()
+            and Path("/usr/lib/qt6/qml/Ryoku/Ryogami/libryogami-picker.so").is_file()):
+        return ["qs", "-p", str(root / "qml/shell.qml")]
     native = Path(__file__).resolve().parent / "target" / "release" / "hypr-switch-overlay"
     if native.is_file() and os.access(native, os.X_OK):
         return [str(native)]
@@ -185,10 +198,17 @@ def overlay_design():
     return design if design in ("material", "adwaita", "fluent") else "lithic"
 
 
-def overlay_environment() -> dict[str, str]:
+def overlay_environment(state=None) -> dict[str, str]:
     """Restore a usable Wayland environment when Hyprland exec_cmd omits it."""
     env = os.environ.copy()
+    env["HYPR_SWITCH_CLI"] = str(Path(__file__).resolve())
     env["HYPR_SWITCH_DESIGN"] = overlay_design()
+    if state is not None:
+        imports = str(Path(__file__).resolve().parent / "target/qml")
+        env["QML_IMPORT_PATH"] = os.pathsep.join(filter(None, [imports, env.get("QML_IMPORT_PATH")]))
+        env["QML_XHR_ALLOW_FILE_READ"] = "1"
+        env["HYPR_SWITCH_SESSION"] = str(session_path())
+        env["HYPR_SWITCH_TOKEN"] = state["token"]
     runtime_dir = env.get("XDG_RUNTIME_DIR")
     if not env.get("WAYLAND_DISPLAY") and runtime_dir:
         sockets = sorted(Path(runtime_dir).glob("wayland-[0-9]*"))
@@ -197,7 +217,7 @@ def overlay_environment() -> dict[str, str]:
     return env
 
 
-def cycle_workspace():
+def cycle_workspace(step=1, *, existing=False, address=None):
     # Serialize repeated keybind processes so a fast key-repeat cannot lose a step.
     lock_path = state_dir() / "alt-tab.lock"
     with lock_path.open("w") as lock:
@@ -208,38 +228,45 @@ def cycle_workspace():
         active_id = active["id"]
         state = read_json(session_path(), None)
         if not valid_session(state, items, monitor):
+            if existing:
+                return
             history = read_json(history_path(), {})
             order = mru_order(items, monitor, active_id, history)
-            if len(order) < 2:
-                print("Không có workspace khác trên màn hình đang focus.")
-                return
-            windows = window_order(monitor, order)
+            info = {}
+            windows = window_order(monitor, order, info)
             if len(windows) < 2:
                 print("Không có cửa sổ khác để chuyển focus.")
                 return
             state = {
+                "token": secrets.token_hex(16),
+                "info": info,
                 "monitor": monitor,
                 "order": order,
-                "index": 1,
+                "index": 0,
                 "windows": windows,
-                "window_index": 1,
+                "window_index": step % len(windows),
             }
             write_json_atomic(session_path(), state)
             subprocess.Popen(
                 overlay_command(),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, start_new_session=True,
-                env=overlay_environment(),
+                env=overlay_environment(state),
             )
         else:
             clients = hypr("-j", "clients")
             live_addresses = {client.get("address") for client in clients}
             state["windows"] = [address for address in state["windows"] if address in live_addresses]
-            if not state["windows"]:
+            if len(state["windows"]) < 2:
                 session_path().unlink(missing_ok=True)
                 return
             state["window_index"] %= len(state["windows"])
-            state = advance_window(state)
+            if address is not None:
+                if address not in state["windows"]:
+                    return
+                state["window_index"] = state["windows"].index(address)
+            else:
+                state = advance_window(state, step)
             selected = state["windows"][state["window_index"]]
             selected_ws = next((c.get("workspace", {}).get("id") for c in clients if c.get("address") == selected), None)
             if selected_ws in state["order"]:
@@ -249,18 +276,20 @@ def cycle_workspace():
         print(selected)
 
 
-def commit_workspace():
+def commit_workspace(address=None, token=None):
     with (state_dir() / "alt-tab.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = read_json(session_path(), None)
-        if not state or not isinstance(state.get("order"), list):
+        if not state or (token and state.get("token") != token) or not isinstance(state.get("order"), list):
             return
         active = hypr("-j", "activeworkspace")
         items = workspaces()
         if not valid_session(state, items, active.get("monitor")):
             session_path().unlink(missing_ok=True)
             return
-        selected = state["windows"][state["window_index"]]
+        selected = address or state["windows"][state["window_index"]]
+        if selected not in state["windows"]:
+            return
         clients = hypr("-j", "clients")
         client = next((c for c in clients if c.get("address") == selected), None)
         if client is None:
@@ -270,8 +299,8 @@ def commit_workspace():
         if target not in state["order"]:
             session_path().unlink(missing_ok=True)
             raise RuntimeError("workspace của cửa sổ được chọn không còn trong phiên Alt+Tab")
-        focus_workspace(str(target))
-        hypr("dispatch", 'hl.dsp.window.close({ window = "class:dev.hyprswitch.Preview" })')
+        if active["id"] != target:
+            focus_workspace(str(target))
         focus_window(selected)
         history = read_json(history_path(), {})
         previous = [i for i in history.get(state["monitor"], []) if i != target]
@@ -280,10 +309,11 @@ def commit_workspace():
         session_path().unlink(missing_ok=True)
 
 
-def cancel_workspace():
+def cancel_workspace(token=None):
     with (state_dir() / "alt-tab.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        session_path().unlink(missing_ok=True)
+        if not token or read_json(session_path(), {}).get("token") == token:
+            session_path().unlink(missing_ok=True)
 
 
 def compact_plan(ws):
@@ -347,16 +377,23 @@ def launch_ui():
             self.win.add_css_class(overlay_design())
             self.win.set_resizable(False)
             self.win.set_modal(True)
-            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-            outer.set_margin_top(20); outer.set_margin_bottom(20); outer.set_margin_start(24); outer.set_margin_end(24)
-            self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=32)
-            self.title.add_css_class("heading")
-            outer.append(self.title)
-            self.row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            outer.append(self.row)
-            hint = Gtk.Label(label="Tab để chọn tiếp     Thả Alt để chuyển")
-            hint.add_css_class("hint"); outer.append(hint)
-            self.win.set_child(outer)
+            self.width = 480
+            self.row = Gtk.Box(spacing=12, margin_top=8, margin_bottom=16)
+
+            def fit_monitor(window):
+                if "Cairo" in window.get_renderer().__gtype__.name:
+                    window.add_css_class("flat")
+                monitor = window.get_display().get_monitor_at_surface(window.get_surface())
+                if monitor:
+                    area = monitor.get_geometry()
+                    self.width = max(160, min((area.width - 68) * 51 // 100, area.height, 1200))
+                    self.draw_items()
+
+            self.win.connect("map", fit_monitor)
+            keys = Gtk.EventControllerKey()
+            keys.connect("key-pressed", self.key_pressed)
+            self.win.add_controller(keys)
+            self.win.set_child(self.row)
             self.draw_items()
             self.win.present()
             GLib.timeout_add(55, self.refresh_session)
@@ -364,25 +401,61 @@ def launch_ui():
             while child := self.row.get_first_child(): self.row.remove(child)
             windows = self.session["windows"]
             index = self.session["window_index"]
-            self.title.set_text(f"Chuyển cửa sổ    {index + 1} / {len(windows)}")
-            start = max(0, min(index - 1, len(windows) - 3))
-            for i, address in enumerate(windows[start:start + 3], start):
-                client = self.clients.get(address, {})
-                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-                box.add_css_class("tile")
-                box.set_size_request(220, 100)
-                if i == index:
-                    box.add_css_class("chosen")
-                workspace = client.get("workspace", {}).get("id", "—")
-                heading = Gtk.Label(label=f"Không gian {workspace}" + ("    ✓" if i == index else ""), xalign=0)
-                heading.add_css_class("workspace")
-                box.append(heading)
-                for key in ("class", "title"):
-                    label = Gtk.Label(label=client.get(key) or "—", xalign=0,
-                                      ellipsize=Pango.EllipsizeMode.END, max_width_chars=18)
-                    label.add_css_class("heading" if key == "class" else "hint")
-                    box.append(label)
+            height = self.width * 47 // 100
+            self.row.set_margin_start(height // 6 + 8)
+            self.row.set_margin_end(height // 6 + 8)
+            radius = min(2, len(windows) // 2)
+            for offset in range(-radius, radius + 1):
+                box = Gtk.Overlay()
+                box.set_size_request(self.width if not offset else self.width * 19 // 100, height)
                 self.row.append(box)
+                if -2 * offset == len(windows):
+                    continue
+                address = windows[(index + offset) % len(windows)]
+                client = self.clients.get(address, {})
+                app = client.get("class") or "window"
+                box.add_css_class("tile")
+                box.set_overflow(Gtk.Overflow.HIDDEN)
+                box.set_opacity((1, 0.86, 0.48, 0.2)[abs(offset)])
+                icon = app.lower()
+                if not Gtk.IconTheme.get_for_display(self.win.get_display()).has_icon(icon):
+                    icon = "application-x-executable-symbolic"
+                body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, valign=Gtk.Align.CENTER)
+                image = Gtk.Image.new_from_icon_name(icon)
+                image.set_pixel_size(min(height // 3, 64))
+                body.append(image)
+                box.add_overlay(body)
+                if not offset:
+                    box.add_css_class("chosen")
+                    name = Gtk.Label(label=app, ellipsize=Pango.EllipsizeMode.END)
+                    name.add_css_class("heading")
+                    body.append(name)
+                    workspace = client.get("workspace", {}).get("id", "")
+                    badge = Gtk.Label(label=f"{index+1}    /    {len(windows)}     •     WS {workspace}",
+                                      halign=Gtk.Align.START, valign=Gtk.Align.START)
+                    badge.add_css_class("badge")
+                    box.add_overlay(badge)
+                    title = Gtk.Label(label=client.get("title") or app, xalign=0, valign=Gtk.Align.END,
+                                      ellipsize=Pango.EllipsizeMode.END)
+                    title.add_css_class("caption")
+                    box.add_overlay(title)
+                click = Gtk.GestureClick()
+                click.connect("released", lambda *_, addr=address: commit_workspace(addr))
+                box.add_controller(click)
+
+        def key_pressed(self, controller, key, code, mods):
+            if key == Gdk.KEY_Escape:
+                cancel_workspace()
+            elif key == Gdk.KEY_Return:
+                commit_workspace()
+            else:
+                steps = {Gdk.KEY_Left: -1, Gdk.KEY_Right: 1, Gdk.KEY_Up: -1,
+                         Gdk.KEY_Down: 1, Gdk.KEY_ISO_Left_Tab: -1}
+                if key not in steps:
+                    return False
+                cycle_workspace(steps[key], existing=True)
+                self.refresh_session()
+            return True
 
         def refresh_session(self):
             state = read_json(session_path(), None)
@@ -390,9 +463,10 @@ def launch_ui():
                 self.quit()
                 return GLib.SOURCE_REMOVE
             if state != self.session:
-                if state["windows"] != self.session["windows"]:
-                    self.clients = {c["address"]: c for c in hypr("-j", "clients")}
+                changed = state["windows"] != self.session["windows"]
                 self.session = state
+                if changed:
+                    self.clients = {c["address"]: c for c in hypr("-j", "clients")}
                 self.draw_items()
             return GLib.SOURCE_CONTINUE
 
@@ -407,9 +481,15 @@ def main():
     parser = argparse.ArgumentParser(prog="hypr-switch", description="Workspace switcher and safe cleanup planner for Hyprland 0.57.2+")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("ui", help="Mở overlay cho phiên Alt+Tab đang chạy")
-    sub.add_parser("cycle", help="Alt+Tab: tiến lựa chọn workspace MRU, chưa commit")
+    cycle = sub.add_parser("cycle", help="Duyệt cửa sổ theo lần dùng gần nhất")
+    cycle.add_argument("--reverse", action="store_true")
+    sub.add_parser("move").add_argument("step", type=int)
+    sub.add_parser("select").add_argument("address")
+    pick = sub.add_parser("pick")
+    pick.add_argument("address")
+    pick.add_argument("token", nargs="?")
     sub.add_parser("commit", help="Alt release: chuyển sang workspace đang chọn")
-    sub.add_parser("cancel", help="Hủy phiên Alt+Tab")
+    sub.add_parser("cancel", help="Hủy phiên Alt+Tab").add_argument("token", nargs="?")
     sub.add_parser("overlay", help=argparse.SUPPRESS)
     for name in ("next", "previous", "back", "forward"):
         sub.add_parser(name, help="Chuyển workspace")
@@ -418,11 +498,18 @@ def main():
     clean.add_argument("--apply", action="store_true", help="Áp dụng kế hoạch compact")
     args = parser.parse_args()
     try:
-        if args.command == "ui": launch_ui()
+        if args.command == "ui":
+            state = read_json(session_path(), {})
+            if state.get("token"):
+                command = overlay_command()
+                os.execvpe(command[0], command, overlay_environment(state))
         elif args.command == "overlay": launch_ui()
-        elif args.command == "cycle": cycle_workspace()
+        elif args.command == "cycle": cycle_workspace(-1 if args.reverse else 1)
+        elif args.command == "move": cycle_workspace(args.step, existing=True)
+        elif args.command == "select": cycle_workspace(existing=True, address=args.address)
+        elif args.command == "pick": commit_workspace(args.address, args.token)
         elif args.command == "commit": commit_workspace()
-        elif args.command == "cancel": cancel_workspace()
+        elif args.command == "cancel": cancel_workspace(args.token)
         elif args.command == "cleanup":
             if args.apply and not args.compact: parser.error("--apply yêu cầu --compact")
             cleanup(args.apply)
